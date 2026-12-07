@@ -43,6 +43,41 @@ func (d *peerMsgHandler) HandleRaftReady() {
 		return
 	}
 	// Your Code Here (2B).
+	if !d.RaftGroup.HasReady() {
+		return
+	}
+	rd := d.RaftGroup.Ready()
+
+	// Proposals belong to the term in which they were made. After a term
+	// change they can never be committed as proposed; fail them fast so
+	// clients can retry instead of waiting forever.
+	d.rejectStaleProposals()
+
+	snapResult, err := d.peerStorage.SaveReadyState(&rd)
+	if err != nil {
+		log.Fatalf("%s save ready state failed: %v", d.Tag, err)
+	}
+
+	// Messages may only be sent after their entries and hard state are durable.
+	d.Send(d.ctx.trans, rd.Messages)
+
+	if snapResult != nil {
+		// Update the store-level region index after installing a snapshot.
+		storeMeta := d.ctx.storeMeta
+		storeMeta.Lock()
+		if snapResult.PrevRegion != nil {
+			storeMeta.regionRanges.Delete(&regionItem{region: snapResult.PrevRegion})
+		}
+		storeMeta.regionRanges.ReplaceOrInsert(&regionItem{region: snapResult.Region})
+		storeMeta.regions[d.regionId] = snapResult.Region
+		storeMeta.Unlock()
+		d.SetRegion(snapResult.Region)
+	}
+
+	for i := range rd.CommittedEntries {
+		d.applyCommittedEntry(&rd.CommittedEntries[i])
+	}
+	d.RaftGroup.Advance(rd)
 }
 
 func (d *peerMsgHandler) HandleMsg(msg message.Msg) {
@@ -114,6 +149,22 @@ func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *
 		return
 	}
 	// Your Code Here (2B).
+	data, err := msg.Marshal()
+	if err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+	index := d.nextProposalIndex()
+	term := d.Term()
+	if err = d.RaftGroup.Propose(data); err != nil {
+		cb.Done(ErrResp(err))
+		return
+	}
+	d.proposals = append(d.proposals, &proposal{
+		index: index,
+		term:  term,
+		cb:    cb,
+	})
 }
 
 func (d *peerMsgHandler) onTick() {
@@ -223,9 +274,9 @@ func (d *peerMsgHandler) validateRaftMessage(msg *rspb.RaftMessage) bool {
 	return true
 }
 
-/// Checks if the message is sent to the correct peer.
-///
-/// Returns true means that the message can be dropped silently.
+// / Checks if the message is sent to the correct peer.
+// /
+// / Returns true means that the message can be dropped silently.
 func (d *peerMsgHandler) checkMessage(msg *rspb.RaftMessage) bool {
 	fromEpoch := msg.GetRegionEpoch()
 	isVoteMsg := util.IsVoteMessage(msg.Message)

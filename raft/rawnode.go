@@ -70,12 +70,20 @@ type Ready struct {
 type RawNode struct {
 	Raft *Raft
 	// Your Data Here (2A).
+	prevSoftSt *SoftState
+	prevHardSt pb.HardState
 }
 
 // NewRawNode returns a new RawNode given configuration and a list of raft peers.
 func NewRawNode(config *Config) (*RawNode, error) {
 	// Your Code Here (2A).
-	return nil, nil
+	r := newRaft(config)
+	rn := &RawNode{
+		Raft:       r,
+		prevSoftSt: r.softState(),
+		prevHardSt: r.hardState(),
+	}
+	return rn, nil
 }
 
 // Tick advances the internal logical clock by a single tick.
@@ -143,12 +151,46 @@ func (rn *RawNode) Step(m pb.Message) error {
 // Ready returns the current point-in-time state of this RawNode.
 func (rn *RawNode) Ready() Ready {
 	// Your Code Here (2A).
-	return Ready{}
+	r := rn.Raft
+	rd := Ready{
+		Entries:          r.RaftLog.unstableEntries(),
+		CommittedEntries: r.RaftLog.nextEnts(),
+		Messages:         r.msgs,
+	}
+	if softSt := r.softState(); !softStateEqual(softSt, rn.prevSoftSt) {
+		rd.SoftState = softSt
+	}
+	if hardSt := r.hardState(); !isHardStateEqual(hardSt, rn.prevHardSt) {
+		rd.HardState = hardSt
+	}
+	if r.RaftLog.pendingSnapshot != nil {
+		rd.Snapshot = *r.RaftLog.pendingSnapshot
+	}
+	r.msgs = make([]pb.Message, 0)
+	return rd
+}
+
+func softStateEqual(a, b *SoftState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Lead == b.Lead && a.RaftState == b.RaftState
 }
 
 // HasReady called when RawNode user need to check if any Ready pending.
 func (rn *RawNode) HasReady() bool {
 	// Your Code Here (2A).
+	r := rn.Raft
+	if !softStateEqual(r.softState(), rn.prevSoftSt) {
+		return true
+	}
+	if !isHardStateEqual(r.hardState(), rn.prevHardSt) {
+		return true
+	}
+	if len(r.msgs) > 0 || len(r.RaftLog.unstableEntries()) > 0 ||
+		len(r.RaftLog.nextEnts()) > 0 || r.RaftLog.pendingSnapshot != nil {
+		return true
+	}
 	return false
 }
 
@@ -156,6 +198,28 @@ func (rn *RawNode) HasReady() bool {
 // last Ready results.
 func (rn *RawNode) Advance(rd Ready) {
 	// Your Code Here (2A).
+	if !IsEmptyHardState(rd.HardState) {
+		rn.prevHardSt = rd.HardState
+	}
+	if len(rd.Entries) > 0 {
+		last := rd.Entries[len(rd.Entries)-1].Index
+		if last > rn.Raft.RaftLog.stabled {
+			rn.Raft.RaftLog.stabled = last
+		}
+	}
+	if len(rd.CommittedEntries) > 0 {
+		last := rd.CommittedEntries[len(rd.CommittedEntries)-1].Index
+		if last > rn.Raft.RaftLog.applied {
+			rn.Raft.RaftLog.applied = last
+		}
+	}
+	if !IsEmptySnap(&rd.Snapshot) {
+		rn.Raft.RaftLog.pendingSnapshot = nil
+	}
+	// The application has persisted its apply state, so the in-memory log
+	// can drop any prefix compacted through PeerStorage.
+	rn.Raft.RaftLog.maybeCompact()
+	rn.prevSoftSt = rn.Raft.softState()
 }
 
 // GetProgress return the Progress of this node and its peers, if this
