@@ -178,12 +178,13 @@ func newRaft(c *Config) *Raft {
 	if len(peerIDs) == 0 {
 		peerIDs = confState.Nodes
 	}
-	prs := make(map[uint64]*Progress, len(peerIDs)+1)
+	// An empty peer set means this is an uninitialized replicated peer (or a
+	// removed member), not a one-node cluster. In particular, do not invent a
+	// sole local voter: a new peer could otherwise elect itself with quorum 1
+	// before its snapshot/configuration arrives.
+	prs := make(map[uint64]*Progress, len(peerIDs))
 	for _, id := range peerIDs {
 		prs[id] = &Progress{Next: raftLog.lastIndex() + 1}
-	}
-	if _, ok := prs[c.ID]; !ok {
-		prs[c.ID] = &Progress{Next: raftLog.lastIndex() + 1}
 	}
 
 	r := &Raft{
@@ -230,6 +231,7 @@ func (r *Raft) reset(term uint64) {
 	r.Lead = None
 	r.electionElapsed = 0
 	r.heartbeatElapsed = 0
+	r.leadTransferee = 0
 	r.resetRandomizedElectionTimeout()
 }
 
@@ -307,10 +309,12 @@ func (r *Raft) sendAppend(to uint64) bool {
 // sendHeartbeat sends a heartbeat RPC to the given peer.
 func (r *Raft) sendHeartbeat(to uint64) {
 	// Your Code Here (2A).
+	// Heartbeats in this skeleton carry no commit index; commit propagation
+	// happens through MsgAppend. Commit == 0 also marks the heartbeat as an
+	// initial message, allowing a store to create a missing peer.
 	r.send(pb.Message{
 		MsgType: pb.MessageType_MsgHeartbeat,
 		To:      to,
-		Commit:  r.RaftLog.committed,
 	})
 }
 
@@ -359,7 +363,7 @@ func (r *Raft) bcastHeartbeat() {
 // maybeCommit advances the commit index to the highest current-term entry
 // replicated on a quorum. It returns true if the commit index changed.
 func (r *Raft) maybeCommit() bool {
-	if r.State != StateLeader {
+	if r.State != StateLeader || len(r.Prs) == 0 {
 		return false
 	}
 	matches := make([]uint64, 0, len(r.Prs))
@@ -383,6 +387,11 @@ func (r *Raft) maybeCommit() bool {
 // tick advances the internal logical clock by a single tick.
 func (r *Raft) tick() {
 	// Your Code Here (2A).
+	if _, ok := r.Prs[r.id]; !ok {
+		// Uninitialized peers must wait for a leader message/snapshot before
+		// joining elections; removed peers must not campaign either.
+		return
+	}
 	if r.State == StateLeader {
 		r.heartbeatElapsed++
 		if r.heartbeatElapsed >= r.heartbeatTimeout {
@@ -445,6 +454,9 @@ func (r *Raft) becomeLeader() {
 }
 
 func (r *Raft) campaign() {
+	if _, ok := r.Prs[r.id]; !ok {
+		return
+	}
 	r.becomeCandidate()
 	if r.quorum() == 1 {
 		r.becomeLeader()
@@ -511,7 +523,8 @@ func (r *Raft) Step(m pb.Message) error {
 	// Your Code Here (2A).
 	local := m.MsgType == pb.MessageType_MsgHup ||
 		m.MsgType == pb.MessageType_MsgBeat ||
-		m.MsgType == pb.MessageType_MsgPropose
+		m.MsgType == pb.MessageType_MsgPropose ||
+		m.MsgType == pb.MessageType_MsgTransferLeader
 
 	if !local {
 		if m.Term > r.Term {
@@ -534,6 +547,22 @@ func (r *Raft) Step(m pb.Message) error {
 
 	if m.MsgType == pb.MessageType_MsgRequestVote {
 		r.handleRequestVote(m)
+		return nil
+	}
+
+	if m.MsgType == pb.MessageType_MsgTransferLeader {
+		r.handleTransferLeader(m)
+		return nil
+	}
+	if m.MsgType == pb.MessageType_MsgTimeoutNow {
+		// A removed/non-member must not start an election.
+		if _, ok := r.Prs[r.id]; !ok {
+			return nil
+		}
+		if r.State != StateLeader {
+			// Start immediately without waiting for the election timeout.
+			r.campaign()
+		}
 		return nil
 	}
 
@@ -575,6 +604,10 @@ func (r *Raft) Step(m pb.Message) error {
 		case pb.MessageType_MsgBeat:
 			r.bcastHeartbeat()
 		case pb.MessageType_MsgPropose:
+			if r.leadTransferee != None {
+				// Stop accepting proposals while leadership transfer is pending.
+				return nil
+			}
 			ents := make([]pb.Entry, 0, len(m.Entries))
 			for _, e := range m.Entries {
 				ents = append(ents, *e)
@@ -636,12 +669,64 @@ func (r *Raft) handleAppendResponse(m pb.Message) {
 	r.maybeCommit()
 	if pr.Match < r.RaftLog.LastIndex() {
 		r.sendAppend(m.From)
+	} else {
+		r.maybeSendTimeoutNow(m.From)
+	}
+}
+
+func (r *Raft) handleTransferLeader(m pb.Message) {
+	if r.State != StateLeader {
+		// Forward the local request to the known leader.
+		if r.Lead != None {
+			m.To = r.Lead
+			r.send(m)
+		}
+		return
+	}
+	target := m.From
+	if target == r.id {
+		// Cancels any pending transfer and keeps leadership.
+		r.leadTransferee = None
+		return
+	}
+	if _, ok := r.Prs[target]; !ok {
+		return
+	}
+	r.leadTransferee = target
+	// Help the target catch up before asking it to take over.
+	r.sendAppend(target)
+	r.maybeSendTimeoutNow(target)
+}
+
+func (r *Raft) maybeSendTimeoutNow(target uint64) {
+	if r.State != StateLeader || r.leadTransferee != target {
+		return
+	}
+	pr, ok := r.Prs[target]
+	if !ok || pr.Match < r.RaftLog.LastIndex() {
+		return
+	}
+	r.leadTransferee = None
+	r.send(pb.Message{MsgType: pb.MessageType_MsgTimeoutNow, To: target})
+}
+
+// observeLeader gives an uninitialized peer a minimal voter view until its
+// snapshot arrives. Without the leader in Prs it would believe quorum is one.
+func (r *Raft) observeLeader(from uint64) {
+	if len(r.Prs) != 0 {
+		return
+	}
+	last := r.RaftLog.LastIndex()
+	r.Prs[r.id] = &Progress{Next: last + 1}
+	if from != None && from != r.id {
+		r.Prs[from] = &Progress{Next: last + 1}
 	}
 }
 
 // handleAppendEntries handle AppendEntries RPC request
 func (r *Raft) handleAppendEntries(m pb.Message) {
 	// Your Code Here (2A).
+	r.observeLeader(m.From)
 	r.Lead = m.From
 	r.electionElapsed = 0
 
@@ -704,6 +789,7 @@ func (r *Raft) handleAppendEntries(m pb.Message) {
 // handleHeartbeat handle Heartbeat RPC request
 func (r *Raft) handleHeartbeat(m pb.Message) {
 	// Your Code Here (2A).
+	r.observeLeader(m.From)
 	r.Lead = m.From
 	r.electionElapsed = 0
 	// A heartbeat carries no prev-log matching information, so it must not
@@ -758,9 +844,22 @@ func (r *Raft) handleSnapshot(m pb.Message) {
 // addNode add a new node to raft group
 func (r *Raft) addNode(id uint64) {
 	// Your Code Here (3A).
+	if _, ok := r.Prs[id]; ok {
+		return
+	}
+	r.Prs[id] = &Progress{Next: r.RaftLog.LastIndex() + 1, Match: 0}
 }
 
 // removeNode remove a node from raft group
 func (r *Raft) removeNode(id uint64) {
 	// Your Code Here (3A).
+	delete(r.Prs, id)
+	if r.leadTransferee == id {
+		r.leadTransferee = 0
+	}
+	// Shrinking the quorum can make pending current-term entries committed
+	// immediately (e.g. removing the only slow follower in a 2-node group).
+	if r.State == StateLeader {
+		r.maybeCommit()
+	}
 }

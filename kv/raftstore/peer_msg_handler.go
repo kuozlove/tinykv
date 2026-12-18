@@ -10,6 +10,7 @@ import (
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/snap"
 	"github.com/pingcap-incubator/tinykv/kv/raftstore/util"
 	"github.com/pingcap-incubator/tinykv/log"
+	"github.com/pingcap-incubator/tinykv/proto/pkg/eraftpb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/metapb"
 	"github.com/pingcap-incubator/tinykv/proto/pkg/raft_cmdpb"
 	rspb "github.com/pingcap-incubator/tinykv/proto/pkg/raft_serverpb"
@@ -76,6 +77,12 @@ func (d *peerMsgHandler) HandleRaftReady() {
 
 	for i := range rd.CommittedEntries {
 		d.applyCommittedEntry(&rd.CommittedEntries[i])
+		if d.stopped {
+			// Applying the removal destroyed this peer. Do not apply later
+			// entries from the same Ready batch: that would resurrect the
+			// apply/region metadata just deleted by destroyPeer.
+			break
+		}
 	}
 	d.RaftGroup.Advance(rd)
 }
@@ -149,6 +156,60 @@ func (d *peerMsgHandler) proposeRaftCommand(msg *raft_cmdpb.RaftCmdRequest, cb *
 		return
 	}
 	// Your Code Here (2B).
+	if admin := msg.GetAdminRequest(); admin != nil {
+		switch admin.GetCmdType() {
+		case raft_cmdpb.AdminCmdType_TransferLeader:
+			target := admin.GetTransferLeader().GetPeer().GetId()
+			d.RaftGroup.TransferLeader(target)
+			resp := newCmdResp()
+			resp.AdminResponse = &raft_cmdpb.AdminResponse{
+				CmdType:        raft_cmdpb.AdminCmdType_TransferLeader,
+				TransferLeader: &raft_cmdpb.TransferLeaderResponse{},
+			}
+			BindRespTerm(resp, d.Term())
+			cb.Done(resp)
+			return
+		case raft_cmdpb.AdminCmdType_ChangePeer:
+			change := admin.GetChangePeer()
+			if change.GetChangeType() == eraftpb.ConfChangeType_RemoveNode &&
+				d.IsLeader() && len(d.Region().GetPeers()) == 2 &&
+				change.GetPeer().GetId() == d.PeerId() {
+				// If the leader destroys itself in a two-node group before the
+				// follower learns the committed removal, the follower keeps
+				// asking the gone leader for a vote and can never win. Transfer
+				// first; the scheduler will retry the removal on the new leader.
+				for _, p := range d.Region().GetPeers() {
+					if p.GetId() != d.PeerId() {
+						d.RaftGroup.TransferLeader(p.GetId())
+						break
+					}
+				}
+				cb.Done(ErrResp(errors.New("transfer leader before removing it from a two-node region")))
+				return
+			}
+			// Keep the original RaftCmdRequest in ConfChange.Context so the
+			// committed entry can still update Region metadata on every peer.
+			data, err := msg.Marshal()
+			if err != nil {
+				cb.Done(ErrResp(err))
+				return
+			}
+			cc := eraftpb.ConfChange{
+				ChangeType: change.GetChangeType(),
+				NodeId:     change.GetPeer().GetId(),
+				Context:    data,
+			}
+			index := d.nextProposalIndex()
+			term := d.Term()
+			if err = d.RaftGroup.ProposeConfChange(cc); err != nil {
+				cb.Done(ErrResp(err))
+				return
+			}
+			d.proposals = append(d.proposals, &proposal{index: index, term: term, cb: cb})
+			return
+		}
+	}
+
 	data, err := msg.Marshal()
 	if err != nil {
 		cb.Done(ErrResp(err))

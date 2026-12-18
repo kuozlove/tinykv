@@ -241,7 +241,12 @@ func (c *Cluster) CallCommandOnLeader(request *raft_cmdpb.RaftCmdRequest, timeou
 		}
 		if resp.Header.Error != nil {
 			err := resp.Header.Error
-			if err.GetStaleCommand() != nil || err.GetEpochNotMatch() != nil || err.GetNotLeader() != nil {
+			if err.GetEpochNotMatch() != nil {
+				// Let Request refresh region metadata and retry with the new
+				// epoch. Retrying the same request in this loop cannot work.
+				return resp, txn
+			}
+			if err.GetStaleCommand() != nil || err.GetNotLeader() != nil {
 				log.Debugf("encouter retryable err %+v", resp)
 				if err.GetNotLeader() != nil && err.GetNotLeader().Leader != nil {
 					leader = err.GetNotLeader().Leader

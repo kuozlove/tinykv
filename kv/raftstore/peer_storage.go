@@ -346,6 +346,7 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 		return nil, errors.New("snapshot has no region")
 	}
 	prevRegion := ps.region
+	wasInitialized := ps.isInitialized()
 	index := snapshot.GetMetadata().GetIndex()
 	term := snapshot.GetMetadata().GetTerm()
 
@@ -353,7 +354,13 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 	if err := ps.clearMeta(kvWB, raftWB); err != nil {
 		return nil, err
 	}
-	ps.clearExtraData(newRegion)
+	if wasInitialized {
+		// The old range is meaningful only for an initialized peer. An
+		// uninitialized peer has empty start/end keys, which must not be
+		// interpreted as the whole keyspace: this store may already host
+		// other split regions sharing the same Badger DB.
+		ps.clearExtraData(newRegion)
+	}
 
 	if ps.raftState.HardState == nil {
 		ps.raftState.HardState = new(eraftpb.HardState)
@@ -381,12 +388,19 @@ func (ps *PeerStorage) ApplySnapshot(snapshot *eraftpb.Snapshot, kvWB *engine_ut
 	// completion before the raft worker advances the RawNode.
 	notifier := make(chan bool, 1)
 	ps.snapState = snap.SnapState{StateType: snap.SnapState_Applying}
+	cleanStart, cleanEnd := newRegion.GetStartKey(), newRegion.GetEndKey()
+	if wasInitialized {
+		// RegionTaskApply cleans the range owned by this peer before the
+		// snapshot. For an initialized peer that is its old range; extra
+		// old range outside the snapshot was already scheduled above.
+		cleanStart, cleanEnd = prevRegion.GetStartKey(), prevRegion.GetEndKey()
+	}
 	ps.regionSched <- &runner.RegionTaskApply{
 		RegionId: ps.region.GetId(),
 		Notifier: notifier,
 		SnapMeta: snapshot.GetMetadata(),
-		StartKey: newRegion.GetStartKey(),
-		EndKey:   newRegion.GetEndKey(),
+		StartKey: cleanStart,
+		EndKey:   cleanEnd,
 	}
 	applied := <-notifier
 	ps.snapState.StateType = snap.SnapState_Relax

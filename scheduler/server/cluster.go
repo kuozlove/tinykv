@@ -279,7 +279,52 @@ func (c *RaftCluster) handleStoreHeartbeat(stats *schedulerpb.StoreStats) error 
 // processRegionHeartbeat updates the region information.
 func (c *RaftCluster) processRegionHeartbeat(region *core.RegionInfo) error {
 	// Your Code Here (3C).
+	c.Lock()
+	defer c.Unlock()
 
+	newEpoch := region.GetRegionEpoch()
+	origin := c.core.GetRegion(region.GetID())
+	if origin != nil && len(region.GetPeers()) == 0 && len(origin.GetPeers()) > 0 {
+		// An existing region cannot heartbeat with all its peers removed;
+		// such an empty meta is malformed (but brand-new split placeholders
+		// without peers are allowed).
+		return errors.Errorf("region %d heartbeat drops all peers", region.GetID())
+	}
+	if origin != nil {
+		oldEpoch := origin.GetRegionEpoch()
+		if newEpoch.GetVersion() < oldEpoch.GetVersion() ||
+			newEpoch.GetConfVer() < oldEpoch.GetConfVer() {
+			return errors.Errorf("stale region %d heartbeat epoch %v, current %v",
+				region.GetID(), newEpoch, oldEpoch)
+		}
+	} else {
+		// A new region must not overlap with newer split/conf-change state.
+		for _, overlap := range c.core.GetOverlaps(region) {
+			oldEpoch := overlap.GetRegionEpoch()
+			if newEpoch.GetVersion() < oldEpoch.GetVersion() ||
+				newEpoch.GetConfVer() < oldEpoch.GetConfVer() {
+				return errors.Errorf("stale overlapping region %d heartbeat epoch %v, current region %d epoch %v",
+					region.GetID(), newEpoch, overlap.GetID(), oldEpoch)
+			}
+		}
+	}
+
+	// Redundant updates are safe: replacing the region also captures peer,
+	// leader, pending-peer and approximate-size changes with the same epoch.
+	c.core.PutRegion(region)
+	if c.prepareChecker != nil {
+		// Count a region once when its first leader heartbeat makes it
+		// "active", rather than on every repeated heartbeat.
+		leaderChanged := origin == nil ||
+			origin.GetLeader() == nil || region.GetLeader() == nil ||
+			origin.GetLeader().GetId() != region.GetLeader().GetId()
+		if leaderChanged {
+			c.prepareChecker.collect(region)
+		}
+	}
+	for _, store := range c.core.GetStores() {
+		c.updateStoreStatusLocked(store.GetID())
+	}
 	return nil
 }
 

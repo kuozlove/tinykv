@@ -14,10 +14,15 @@
 package schedulers
 
 import (
+	"sort"
+
 	"github.com/pingcap-incubator/tinykv/scheduler/server/core"
 	"github.com/pingcap-incubator/tinykv/scheduler/server/schedule"
+	"github.com/pingcap-incubator/tinykv/scheduler/server/schedule/filter"
 	"github.com/pingcap-incubator/tinykv/scheduler/server/schedule/operator"
 	"github.com/pingcap-incubator/tinykv/scheduler/server/schedule/opt"
+	"github.com/pingcap/log"
+	"go.uber.org/zap"
 )
 
 func init() {
@@ -77,6 +82,60 @@ func (s *balanceRegionScheduler) IsScheduleAllowed(cluster opt.Cluster) bool {
 
 func (s *balanceRegionScheduler) Schedule(cluster opt.Cluster) *operator.Operator {
 	// Your Code Here (3C).
+	filters := []filter.Filter{
+		filter.StoreStateFilter{ActionScope: s.GetName(), MoveRegion: true},
+	}
+	stores := cluster.GetStores()
+	sources := filter.SelectSourceStores(stores, filters, cluster)
+	targets := filter.SelectTargetStores(stores, filters, cluster)
 
+	sort.Slice(sources, func(i, j int) bool {
+		return sources[i].GetRegionSize() > sources[j].GetRegionSize()
+	})
+	sort.Slice(targets, func(i, j int) bool {
+		return targets[i].GetRegionSize() < targets[j].GetRegionSize()
+	})
+
+	for _, source := range sources {
+		sourceID := source.GetID()
+		for retry := 0; retry < balanceRegionRetryLimit; retry++ {
+			region := cluster.RandPendingRegion(sourceID, core.HealthRegionAllowPending())
+			if region == nil {
+				region = cluster.RandFollowerRegion(sourceID, core.HealthRegion())
+			}
+			if region == nil {
+				region = cluster.RandLeaderRegion(sourceID, core.HealthRegion())
+			}
+			if region == nil {
+				break
+			}
+			if len(region.GetPeers()) < cluster.GetMaxReplicas() {
+				break
+			}
+
+			for _, target := range targets {
+				targetID := target.GetID()
+				if targetID == sourceID || region.GetStorePeer(targetID) != nil {
+					continue
+				}
+				if source.GetRegionSize()-target.GetRegionSize() <= 2*region.GetApproximateSize() {
+					continue
+				}
+				peer, err := cluster.AllocPeer(targetID)
+				if err != nil {
+					log.Debug("failed to allocate peer", zap.Uint64("store", targetID), zap.Error(err))
+					continue
+				}
+				op, err := operator.CreateMovePeerOperator(
+					s.GetName(), cluster, region, operator.OpBalance, sourceID, targetID, peer.GetId())
+				if err != nil {
+					log.Debug("failed to create move-peer operator",
+						zap.Uint64("region", region.GetID()), zap.Error(err))
+					continue
+				}
+				return op
+			}
+		}
+	}
 	return nil
 }
