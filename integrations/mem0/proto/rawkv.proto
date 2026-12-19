@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package tinykvpb;
+
+// Wire-compatible subset of kvrpcpb.Context.
+message RegionEpoch {
+  uint64 conf_ver = 1;
+  uint64 version = 2;
+}
+
+message Peer {
+  uint64 id = 1;
+  uint64 store_id = 2;
+}
+
+message Context {
+  uint64 region_id = 1;
+  RegionEpoch region_epoch = 2;
+  Peer peer = 3;
+  uint64 term = 5;
+}
+
+// The real errorpb.Error has more fields; an empty message still preserves
+// unknown fields and lets the adapter detect that a region error was set.
+message Error {}
+
+message KeyError {}
+
+message RawGetRequest {
+  Context context = 1;
+  bytes key = 2;
+  string cf = 3;
+}
+
+message RawGetResponse {
+  Error region_error = 1;
+  string error = 2;
+  bytes value = 3;
+  bool not_found = 4;
+}
+
+message RawPutRequest {
+  Context context = 1;
+  bytes key = 2;
+  bytes value = 3;
+  string cf = 4;
+}
+
+message RawPutResponse {
+  Error region_error = 1;
+  string error = 2;
+}
+
+message RawDeleteRequest {
+  Context context = 1;
+  bytes key = 2;
+  string cf = 3;
+}
+
+message RawDeleteResponse {
+  Error region_error = 1;
+  string error = 2;
+}
+
+message KvPair {
+  KeyError error = 1;
+  bytes key = 2;
+  bytes value = 3;
+}
+
+message RawScanRequest {
+  Context context = 1;
+  bytes start_key = 2;
+  uint32 limit = 3;
+  string cf = 4;
+}
+
+message RawScanResponse {
+  Error region_error = 1;
+  string error = 2;
+  repeated KvPair kvs = 3;
+}
+
+service TinyKv {
+  rpc RawGet(RawGetRequest) returns (RawGetResponse) {}
+  rpc RawPut(RawPutRequest) returns (RawPutResponse) {}
+  rpc RawDelete(RawDeleteRequest) returns (RawDeleteResponse) {}
+  rpc RawScan(RawScanRequest) returns (RawScanResponse) {}
+}

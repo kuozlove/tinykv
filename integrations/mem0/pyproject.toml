@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mem0-tinykv"
+version = "0.1.0"
+description = "TinyKV history/message backend for Mem0 Agent Memory"
+requires-python = ">=3.10"
+dependencies = [
+  "grpcio>=1.60,<2",
+  "protobuf>=5.29.6,<7",
+]
+
+[project.optional-dependencies]
+mem0 = ["mem0ai>=2.2.1"]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+include = ["mem0_tinykv*"]
+
+[tool.setuptools.package-data]
+mem0_tinykv = ["proto/*.py"]
